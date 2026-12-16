@@ -208,10 +208,10 @@ Transmit copies the supplied levels into the word. It does not turn a
 snapshot into a one-frame pulse. Calling `sim_set_pcmd()` is a simulation
 input. With `A429_ENG_CH` at 0 the vehicle does not replace that input.
 With `A429_ENG_CH` at 1..16, `AP_ARINC429::update()` writes the same level
-into 340, 342 and 344 on every enabled pass. Cold-crank, false-start and
-channel-switch stay 0, because those bits are rising-edge commands and
-must not be held at 1. Rotor brake stays 0. The on-ground bit is 1 when
-`AP_Notify::flags.flying` is false.
+into 340, 342 and 344 on every enabled pass. Channel-switch and rotor
+brake stay 0. Cold-run and false-start stay 0 unless `A429_COLD_CH` or
+`A429_FALS_CH` is assigned. Those two are rising-edge pulses, not levels
+held at 1. The on-ground bit is 1 when `AP_Notify::flags.flying` is false.
 
 ### Table B.16 (label 331, not sent)
 
@@ -479,10 +479,62 @@ no second Nr timeout. A stopped rotor (0 rpm) is a real sample and is
 sent as 0.00 percent. Clearing 311 does not change label 310 or the
 stop, idle, and flight words.
 
+### Cold run and false start
+
+`A429_COLD_CH` and `A429_FALS_CH` default to 0. Zero sends neither
+maintenance bit, so an aircraft that already uses `A429_ENG_CH` is
+unchanged until the operator assigns spare channels. The full names
+are `A429_COLD_CH` (parameter index 24) and `A429_FALS_CH` (index 25).
+Each accepts 0..16. They are not the engine switch (`A429_ENG_CH`,
+live value 6), not motor interlock (aux function 32), and not a flight
+mode. Pick channels that are not the sticks.
+
+A command is a raw PWM rise through 1800, the same comparison as the
+engine channel: PWM above 1800 is high, and 1800 itself is not. The
+sample also has to be inside the existing RC window, greater than 800
+and less than 2200, with the channel present and RC not in failsafe.
+The vehicle reads that PWM with `get_radio_in()`.
+
+The rise is accepted only while the word being sent is stop (`001`)
+and `AP_Notify::flags.flying` is false. Idle, flight, or airborne
+consumes the edge and does not pulse. If a pulse is already running
+and the engine switch requests run, or the aircraft leaves the ground,
+the bit is cleared on that pass.
+
+On the accepted edge, bit 17 (cold run) or bit 18 (false start) is 1
+for 50 ms, which is `A429_MAINT_PULSE_MS` and four 12.5 ms FC slots.
+That is long enough for the periodic transmit to carry 0, then at
+least three words with the bit set, then 0, including when the pulse
+starts just after a slot. The next step after 50 ms writes 0 even if
+the switch is still high. Holding the switch does not repeat the
+command. A low sample arms the next rise. A second rise during the
+50 ms pulse is consumed and does not extend the pulse or queue
+another one: release the switch after the bit has returned to 0, then
+raise it again.
+
+A switch that is already high at boot, when the channel parameter
+changes, or when `A429_ENABLE` comes back on, is not a command until
+it has been seen low and then goes high. A missing channel, a PWM
+outside 800..2200, or RC failsafe does not pulse and clears a bit
+that was 1. If both channels rise on the same pass, or both parameters
+select the same channel, neither bit is sent. A rise on one channel
+while the other pulse is still running is dropped, not delayed.
+
+The protocol does not say whether cold run is fuel without ignition
+or ignition without fuel. This firmware does not assign that meaning.
+Oil drain is not implemented: the protocol material has no command
+code for it.
+
+With the aircraft on the ground and the engine command at stop, the
+data field of 340, 342 and 344 is 65 (stop plus on-ground). A cold-run
+pulse makes that field 73. A false-start pulse makes it 81. Those two
+values are not sent together.
+
 `A429_ENABLE` 0 or `A429_ENG_CH` 0 stops the engine-mode owner from
 overwriting the command snapshot. The three command words are cleared
 only if this logic had taken them over. That release does not clear CLP
-or Nr. Labels 310 and 311 are not part of that snapshot rule: while
+or Nr, and it forgets cold-run and false-start arming. Labels 310 and
+311 are not part of that snapshot rule: while
 `A429_ENABLE` is 1, `update()` writes or clears both from the current
 sample on every pass, including when `A429_ENG_CH` is 0. The same pass
 writes or clears 312, 313, 314, 316 and 321..326. A missing
@@ -539,7 +591,8 @@ not transmitted.
 
 * Parameter group `A429_`, index 34. Indices through 20 are `ENG_CH` 16,
   `NR_INST` 17, `NR_REF` 18, `NR_CRIT` 19, and `RUNUP` 20. Label 310 adds
-  21 `CLP_V0` and 22 `CLP_V100`. `TLM_HZ` is 23. Earlier indices are unchanged.
+  21 `CLP_V0` and 22 `CLP_V100`. `TLM_HZ` is 23. `COLD_CH` is 24 and
+  `FALS_CH` is 25, both default 0. Earlier indices are unchanged.
 * `setup()` calls `init()`.
 * The scheduler calls `update()` at 400 Hz.
 * `update()` fills 310 from the heli collective and 311 from the selected

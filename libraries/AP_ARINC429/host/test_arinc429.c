@@ -1727,6 +1727,353 @@ static void test_tx_telemetry(void)
                 "cleared PCMD2 and PCMD3 are not published");
 }
 
+static uint16_t tx_data(uint32_t word)
+{
+    return (uint16_t)((word >> 13) & 0xFFFFu);
+}
+
+/* stop 001 plus on-ground is 65. Cold-run adds bit 3 (73). False-start adds bit 4 (81). */
+#define MAINT_STOP_GND 65u
+#define MAINT_COLD_GND 73u
+#define MAINT_FALS_GND 81u
+
+static void expect_maint_words(const a429_link_t *link, uint16_t data, const char *msg)
+{
+    static const uint8_t labels[A429_PCMD_N] = {0340, 0342, 0344};
+    uint8_t i;
+
+    expect_true(link->last_tx_count == A429_PCMD_N, msg);
+    for (i = 0; i < A429_PCMD_N; i++) {
+        a429_pcmd_levels_t got;
+        expect_true((link->last_tx[i] & 0xFFu) == labels[i], msg);
+        expect_true(a429_parity_ok(link->last_tx[i]) == 1, msg);
+        expect_true(tx_data(link->last_tx[i]) == data, msg);
+        a429_pcmd_decode(data, &got);
+        expect_true(got.rotor_brake == 0 && got.power_assurance == 0 &&
+                    got.channel_switch == 0 && got.overspeed_a == 0 &&
+                    got.overspeed_b == 0, msg);
+        expect_true(!(got.cold_run && got.false_start), msg);
+    }
+}
+
+static a429_mode_in_t maint_stop_in(uint32_t now_ms)
+{
+    a429_mode_in_t in = engine_run_in(now_ms);
+    in.rc_pwm = 1000;
+    in.armed = 0;
+    in.interlock_high = 0;
+    in.interlock_released = 1;
+    in.on_ground = 1;
+    in.cold_ch = 9;
+    in.cold_present = 1;
+    in.cold_valid = 1;
+    in.cold_pwm = 1000;
+    in.fals_ch = 10;
+    in.fals_present = 1;
+    in.fals_valid = 1;
+    in.fals_pwm = 1000;
+    return in;
+}
+
+static void step_tx(a429_link_t *link, a429_mode_state_t *st, const a429_mode_in_t *in)
+{
+    apply_engine(link, st, in);
+    build_tx(link);
+}
+
+static void test_maint_commands(void)
+{
+    a429_link_t link;
+    a429_mode_state_t st;
+    a429_mode_in_t in;
+    a429_pcmd_levels_t snap;
+    uint32_t t0;
+
+    a429_link_init(&link);
+    memset(&st, 0, sizeof(st));
+    memset(&snap, 0, sizeof(snap));
+    snap.mode = A429_MODE_FLIGHT;
+    snap.rotor_brake = 1;
+    a429_sim_set_pcmd(&link, 0, &snap);
+    in = maint_stop_in(0);
+    in.eng_ch = 0;
+    in.cold_pwm = 1900;
+    expect_true(a429_mode_step(&st, &in, &snap) == 0, "ENG_CH 0 ignores a cold-run edge");
+    build_tx(&link);
+    expect_true(link.sim.pcmd[0].rotor_brake == 1, "a disabled owner leaves the snapshot");
+    expect_true(link.sim.pcmd[0].cold_run == 0, "ENG_CH 0 does not write cold-run");
+
+    /* Already high at boot, and already high when the channel is assigned. */
+    a429_link_init(&link);
+    memset(&st, 0, sizeof(st));
+    in = maint_stop_in(1000);
+    in.cold_ch = 0;
+    in.cold_pwm = 1900;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "COLD_CH 0 sends stop with the bit clear");
+    in.cold_ch = 9;
+    in.now_ms = 1100;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "assigning COLD_CH while high is not an edge");
+    in.now_ms = 1400;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "holding high after enable does not pulse");
+    in.cold_pwm = 1000;
+    in.now_ms = 1500;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "a low sample arms cold-run and sends 0");
+    in.cold_pwm = 1800;
+    in.now_ms = 1600;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "PWM 1800 is not a cold-run rise");
+    in.cold_pwm = 1801;
+    t0 = 1700;
+    in.now_ms = t0;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_COLD_GND, "PWM above 1800 pulses bit 17, data 73");
+    in.now_ms = t0 + A429_MAINT_PULSE_MS - 1u;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_COLD_GND, "the cold-run bit is still 1 inside 50 ms");
+    in.now_ms = t0 + A429_MAINT_PULSE_MS;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "bit 17 returns to 0 at 50 ms");
+    in.now_ms = t0 + 500u;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "holding the cold-run switch high does not repeat");
+
+    in.cold_pwm = 1000;
+    in.now_ms = 3000;
+    step_tx(&link, &st, &in);
+    in.cold_pwm = 2000;
+    in.now_ms = 3100;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_COLD_GND, "low then high pulses cold-run again");
+    in.cold_failsafe = 1;
+    in.now_ms = 3110;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "RC failsafe clears bit 17");
+    in.now_ms = 3400;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "failsafe does not leave bit 17 set");
+    in.cold_failsafe = 0;
+    in.now_ms = 3500;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "a high that was already consumed does not refire");
+
+    in.cold_pwm = 1000;
+    in.now_ms = 3600;
+    step_tx(&link, &st, &in);
+    in.cold_present = 0;
+    in.cold_pwm = 1900;
+    in.now_ms = 3700;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "a missing cold-run channel does not pulse");
+    in.cold_present = 1;
+    in.cold_valid = 0;
+    in.now_ms = 3800;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "rc_valid 0 does not pulse");
+    in.cold_valid = 1;
+    in.cold_pwm = 2500;
+    in.now_ms = 3900;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "PWM 2500 is outside the window");
+    in.cold_pwm = 800;
+    in.now_ms = 4000;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "PWM 800 is outside the window");
+    in.cold_pwm = 2200;
+    in.now_ms = 4100;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "PWM 2200 is outside the window");
+    in.cold_pwm = 1000;
+    in.now_ms = 4200;
+    step_tx(&link, &st, &in);
+    in.cold_pwm = 1900;
+    t0 = 4300;
+    in.now_ms = t0;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_COLD_GND, "a valid rise after invalid samples still pulses");
+    in.cold_present = 0;
+    in.now_ms = t0 + 10u;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "a missing sample during the pulse clears bit 17");
+
+    /* False-start is the same edge on bit 18, and the two bits never share a word. */
+    memset(&st, 0, sizeof(st));
+    in = maint_stop_in(5000);
+    in.cold_pwm = 1900;
+    in.fals_pwm = 1900;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "both switches high at boot send neither bit");
+    in.cold_pwm = 1000;
+    in.fals_pwm = 1000;
+    in.now_ms = 5100;
+    step_tx(&link, &st, &in);
+    in.cold_pwm = 1900;
+    in.fals_pwm = 1900;
+    in.now_ms = 5200;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "both rising together send neither bit");
+    in.now_ms = 5600;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "holding both high does not send a delayed bit");
+    in.cold_pwm = 1000;
+    in.now_ms = 5700;
+    step_tx(&link, &st, &in);
+    in.cold_pwm = 1900;
+    t0 = 5800;
+    in.now_ms = t0;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_COLD_GND, "only cold-run rises, data 73");
+    in.fals_pwm = 1000;
+    in.now_ms = t0 + 10u;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_COLD_GND, "arming false-start does not set bit 18 during cold-run");
+    in.fals_pwm = 1900;
+    in.now_ms = t0 + 20u;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_COLD_GND, "false-start during a cold-run pulse stays 0");
+    in.now_ms = t0 + A429_MAINT_PULSE_MS;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "the consumed false-start edge does not start late");
+    in.fals_pwm = 1000;
+    in.cold_pwm = 1000;
+    in.now_ms = 7000;
+    step_tx(&link, &st, &in);
+    in.fals_pwm = 1900;
+    t0 = 7100;
+    in.now_ms = t0;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_FALS_GND, "false-start alone pulses bit 18, data 81");
+    in.now_ms = t0 + A429_MAINT_PULSE_MS;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "bit 18 returns to 0 at 50 ms");
+
+    /* A second rise during the pulse is consumed. Release after the bit is 0 to arm again. */
+    in.fals_pwm = 1000;
+    in.now_ms = 8000;
+    step_tx(&link, &st, &in);
+    in.fals_pwm = 1900;
+    t0 = 8100;
+    in.now_ms = t0;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_FALS_GND, "false-start pulse starts");
+    in.fals_pwm = 1000;
+    in.now_ms = t0 + 10u;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_FALS_GND, "releasing during the pulse does not cut it short");
+    in.fals_pwm = 1900;
+    in.now_ms = t0 + 20u;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_FALS_GND, "a second rise during the pulse does not extend it");
+    in.now_ms = t0 + A429_MAINT_PULSE_MS;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "the pulse still ends at 50 ms");
+    in.now_ms = t0 + 80u;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "the consumed rise does not start another pulse");
+    in.fals_pwm = 1000;
+    in.now_ms = 9000;
+    step_tx(&link, &st, &in);
+    in.fals_pwm = 1900;
+    in.now_ms = 9100;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_FALS_GND, "low after the pulse re-arms the next rise");
+
+    /* Idle, flight, and airborne ignore the switches and abort a pulse already running. */
+    memset(&st, 0, sizeof(st));
+    in = maint_stop_in(10000);
+    in.cold_pwm = 1000;
+    step_tx(&link, &st, &in);
+    in.cold_pwm = 1900;
+    t0 = 10100;
+    in.now_ms = t0;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_COLD_GND, "cold-run is armed from stop");
+    in.rc_pwm = 1900;
+    in.now_ms = t0 + 10u;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, 67u, "engine run selects idle and clears bit 17");
+    in.rc_pwm = 1000;
+    in.now_ms = t0 + 20u;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "returning to stop with the switch held does not pulse");
+    in.cold_pwm = 1000;
+    in.now_ms = 11000;
+    step_tx(&link, &st, &in);
+    in.rc_pwm = 1900;
+    in.armed = 1;
+    in.interlock_high = 1;
+    in.interlock_released = 0;
+    in.cold_pwm = 1900;
+    in.now_ms = 11100;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, 68u, "flight ignores cold-run, data 68");
+    in = maint_stop_in(12000);
+    memset(&st, 0, sizeof(st));
+    in.on_ground = 0;
+    in.cold_pwm = 1000;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, 1u, "airborne stop is mode 001 with on-ground clear");
+    in.cold_pwm = 1900;
+    in.now_ms = 12100;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, 1u, "airborne ignores cold-run");
+    in.on_ground = 1;
+    in.now_ms = 12200;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "landing with the switch held is not a new edge");
+
+    /* Channel change and unsigned time. */
+    memset(&st, 0, sizeof(st));
+    in = maint_stop_in(0xFFFFFFF0u);
+    in.fals_ch = 0;
+    in.cold_pwm = 1000;
+    step_tx(&link, &st, &in);
+    in.cold_pwm = 1900;
+    t0 = 0xFFFFFFF0u;
+    in.now_ms = t0;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_COLD_GND, "cold-run pulse starts near the millisecond wrap");
+    in.now_ms = t0 + A429_MAINT_PULSE_MS - 1u;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_COLD_GND, "unsigned age stays inside the pulse across the wrap");
+    in.cold_ch = 11;
+    in.now_ms = t0 + 10u;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "changing COLD_CH drops the pulse and does not edge");
+    in.cold_pwm = 1000;
+    in.now_ms = 50;
+    step_tx(&link, &st, &in);
+    in.cold_pwm = 1900;
+    in.now_ms = 60;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_COLD_GND, "the new channel pulses after it has been seen low");
+
+    in.cold_ch = 12;
+    in.fals_ch = 12;
+    in.cold_pwm = 1000;
+    in.fals_pwm = 1000;
+    in.now_ms = 200;
+    step_tx(&link, &st, &in);
+    in.cold_pwm = 1900;
+    in.fals_pwm = 1900;
+    in.now_ms = 300;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "one channel assigned to both commands sends neither bit");
+
+    in.enable = 0;
+    expect_true(a429_mode_step(&st, &in, &snap) == -1, "ENABLE 0 releases the command words");
+    in.enable = 1;
+    in.cold_ch = 9;
+    in.fals_ch = 0;
+    in.cold_pwm = 1900;
+    in.now_ms = 400;
+    step_tx(&link, &st, &in);
+    expect_maint_words(&link, MAINT_STOP_GND, "re-enable with the switch high waits for a low");
+}
+
 int a429_host_tests(void);
 
 int a429_host_tests(void)
@@ -1743,6 +2090,7 @@ int a429_host_tests(void)
     test_invalid_sm_clears_fresh();
     test_rs422_label_wire();
     test_engine_mode();
+    test_maint_commands();
     test_measured_nr();
     test_collective_clp();
     test_fc_airdata();

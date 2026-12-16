@@ -188,10 +188,24 @@ const AP_Param::GroupInfo AP_ARINC429::var_info[] = {
 
     // @Param: ENG_CH
     // @DisplayName: Engine run RC channel
-    // @Description: RC channel that requests engine run. 0 leaves labels 340, 342 and 344 on the simulation snapshot. 1 to 16 select a channel. PWM above 1800 requests run. Low, middle, an invalid sample, or RC failsafe requests stop. There is no separate start label: idle makes the ECU sequence the starter and ignition. Motor interlock is aux function 32, not this channel. This does not move motors, servos, or eRob.
+    // @Description: RC channel that requests engine run. 0 leaves labels 340, 342 and 344 on the simulation snapshot. 1 to 16 select a channel. PWM above 1800 requests run. Low, middle, an invalid sample, or RC failsafe requests stop. There is no separate start label: idle makes the ECU sequence the starter and ignition. Motor interlock is aux function 32, not this channel. Cold-run and false-start use COLD_CH and FALS_CH. This does not move motors, servos, or eRob.
     // @Range: 0 16
     // @User: Advanced
     AP_GROUPINFO("ENG_CH", 16, AP_ARINC429, _eng_ch, 0),
+
+    // @Param: COLD_CH
+    // @DisplayName: Cold-run RC channel
+    // @Description: RC channel for the cold-run command, protocol bit 17 of labels 340, 342 and 344. 0 disables it, which is the default, so an existing aircraft sends no cold-run until a channel is assigned. 1 to 16 select a spare channel. Do not use the engine switch, the motor-interlock channel, or a flight stick. A raw PWM rise through 1800, with the sample inside 800 to 2200 and RC not failed, pulses bit 17 for 50 ms and then clears it. The switch must be seen low before a high counts, including at boot and when this channel number changes. Holding high does not repeat. The pulse is sent only while the engine command is stop and the aircraft is on the ground. A rise on the same pass as FALS_CH sends neither bit.
+    // @Range: 0 16
+    // @User: Advanced
+    AP_GROUPINFO("COLD_CH", 24, AP_ARINC429, _cold_ch, 0),
+
+    // @Param: FALS_CH
+    // @DisplayName: False-start RC channel
+    // @Description: RC channel for the false-start command, protocol bit 18 of labels 340, 342 and 344. 0 disables it, which is the default. 1 to 16 select a spare channel, not the engine switch, the motor interlock, a flight stick, or COLD_CH. The edge, the 50 ms pulse, the arming rule, and the stop plus on-ground gate match COLD_CH. A rise on the same pass as COLD_CH sends neither bit.
+    // @Range: 0 16
+    // @User: Advanced
+    AP_GROUPINFO("FALS_CH", 25, AP_ARINC429, _fals_ch, 0),
 
     // @Param: NR_INST
     // @DisplayName: Rotor RPM sensor instance
@@ -727,6 +741,44 @@ void AP_ARINC429::publish_airdata(void)
                       hour, minute, second, year, month, day);
 }
 
+static uint8_t clamp_switch_channel(int16_t ch)
+{
+    if (ch < 1 || ch > (int16_t)A429_ENG_CH_MAX) {
+        return 0;
+    }
+    return (uint8_t)ch;
+}
+
+/* Same raw-PWM rules as the engine channel. Channel 0 leaves the sample clear. */
+static void read_switch_sample(uint8_t chan, bool failsafe, bool rc_ok,
+                               uint8_t *present, uint8_t *valid, uint8_t *fs, uint16_t *pwm)
+{
+    RC_Channel *c;
+    int16_t raw;
+
+    *present = 0;
+    *valid = 0;
+    *fs = failsafe ? 1u : 0u;
+    *pwm = 0;
+    if (chan < 1u || chan > A429_ENG_CH_MAX) {
+        return;
+    }
+    c = rc().channel((uint8_t)(chan - 1u));
+    if (c == nullptr) {
+        return;
+    }
+    *present = 1u;
+    raw = c->get_radio_in();
+    if (raw > 0) {
+        *pwm = (uint16_t)raw;
+    }
+    if (rc_ok &&
+        raw > (int16_t)RC_Channel::RC_MIN_LIMIT_PWM &&
+        raw < (int16_t)RC_Channel::RC_MAX_LIMIT_PWM) {
+        *valid = 1u;
+    }
+}
+
 void AP_ARINC429::command_engine_mode(void)
 {
     a429_mode_in_t in;
@@ -789,6 +841,12 @@ void AP_ARINC429::command_engine_mode(void)
             in.runup_ms = (uint32_t)(runup_s * 1000.0f);
         }
         in.now_ms = AP_HAL::millis();
+        in.cold_ch = clamp_switch_channel(_cold_ch.get());
+        in.fals_ch = clamp_switch_channel(_fals_ch.get());
+        read_switch_sample(in.cold_ch, failsafe, rc_ok,
+                           &in.cold_present, &in.cold_valid, &in.cold_failsafe, &in.cold_pwm);
+        read_switch_sample(in.fals_ch, failsafe, rc_ok,
+                           &in.fals_present, &in.fals_valid, &in.fals_failsafe, &in.fals_pwm);
     }
 
     step = a429_mode_step(&_mode_state, &in, &levels);

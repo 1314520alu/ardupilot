@@ -49,6 +49,22 @@
 /* AuxSwitchPos HIGH is PWM above this. 1800 itself is middle. */
 #define A429_ENG_PWM_HIGH 1800u
 #define A429_ENG_CH_MAX 16u
+/*
+ * Exclusive raw-PWM window. The same bounds as
+ * RC_Channel::RC_MIN_LIMIT_PWM and RC_MAX_LIMIT_PWM: a sample must be
+ * greater than 800 and less than 2200. 800 and 2200 are not positions.
+ */
+#define A429_PWM_VALID_MIN 800u
+#define A429_PWM_VALID_MAX 2200u
+/*
+ * Cold-run (protocol bit 17) and false-start (protocol bit 18) are
+ * rising-edge commands. The bit is 1 for four FC slots. Labels go out
+ * about every 12.5 ms, so 50 ms still contains at least three words
+ * with the bit set after a 0, including when the pulse starts just
+ * after a slot. The next step clears the bit. It is not held for as
+ * long as the switch stays high.
+ */
+#define A429_MAINT_PULSE_MS 50u
 
 /* Appendix B SM, D31..D30. */
 #define A429_SM_FAIL 0u
@@ -439,6 +455,17 @@ typedef struct {
     float nr_crit_pct;
     uint32_t runup_ms;
     uint32_t now_ms;
+    /* Maintenance switches. Channel 0 is off and does not arm or pulse. */
+    uint8_t cold_ch;
+    uint8_t cold_present;
+    uint8_t cold_valid;
+    uint8_t cold_failsafe;
+    uint16_t cold_pwm;
+    uint8_t fals_ch;
+    uint8_t fals_present;
+    uint8_t fals_valid;
+    uint8_t fals_failsafe;
+    uint16_t fals_pwm;
 } a429_mode_in_t;
 
 typedef struct {
@@ -447,4 +474,13 @@ typedef struct {
     uint8_t flight_timing;
     uint8_t nr_reached;
     uint32_t flight_since_ms;
+    /* Edge arming for cold-run and false-start. Zero means not armed. */
+    uint8_t cold_latched_ch;
+    uint8_t cold_seen_low;
+    uint8_t cold_pulse;
+    uint32_t cold_pulse_ms;
+    uint8_t fals_latched_ch;
+    uint8_t fals_seen_low;
+    uint8_t fals_pulse;
+    uint32_t fals_pulse_ms;
 } a429_mode_state_t;

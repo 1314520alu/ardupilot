@@ -2,6 +2,8 @@
 # A429_TLM_HZ 0 silences named values and stale text. Timeouts stay 0,
 # so silence does not mark a label stale until a *_TO value is set.
 # A429_ENG_CH 6 is the live board RC channel for the engine switch.
+# A429_COLD_CH and A429_FALS_CH stay 0 until spare channels are assigned.
+# 0 does not send cold-run (bit 17) or false-start (bit 18).
 A429_ENABLE,1
 A429_SDI,0
 A429_NG_TO,0
@@ -19,6 +21,8 @@ A429_REM_PORT,8887
 A429_LOC_PORT,0
 A429_FRAME,2
 A429_ENG_CH,6
+A429_COLD_CH,0
+A429_FALS_CH,0
 A429_NR_INST,0
 A429_NR_REF,0
 A429_NR_CRIT,0
