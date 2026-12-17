@@ -28,7 +28,9 @@
  * sensor true airspeed when those samples are valid. Labels 321..326 are
  * UTC from GPS or the RTC, all six together. Labels 317, 320 and 331 are
  * not sent. Labels 340/342/344 are filled from the pilot engine switch
- * when A429_ENG_CH is 1..16.
+ * when A429_ENG_CH is 1..16. A429_COLD_CH and A429_FALS_CH add a 50 ms
+ * cold-run or false-start pulse on those words, and only while the
+ * engine command is stop and the aircraft is on the ground.
  * Those words do not move a motor, a servo, or eRob, and this class does
  * not claim Ethernet. Named values for the words in the current transmit
  * set use the A4X prefix and the same A429_TLM_HZ gate as the received
@@ -119,6 +121,8 @@ private:
     AP_Int32 _loc_port;
     AP_Int8 _frame;
     AP_Int8 _eng_ch;
+    AP_Int8 _cold_ch;
+    AP_Int8 _fals_ch;
     AP_Int8 _nr_inst;
     AP_Float _nr_ref;
     AP_Float _nr_crit;

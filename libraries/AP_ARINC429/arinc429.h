@@ -115,7 +115,9 @@ void a429_link_set_utc(a429_link_t *link, int sample,
  * labels 340/342/344. Returns -1 when ownership is released and those three
  * words must be cleared. Returns 0 when the simulation snapshot must be
  * left alone, including the default eng_ch of 0 before any takeover.
- * Cold-crank, false-start, channel-switch, and rotor-brake are written 0.
+ * Channel-switch and rotor-brake are written 0. Cold-run and false-start
+ * stay 0 unless the matching channel rises while the command is stop
+ * and the aircraft is on the ground. That rise is a 50 ms pulse, then 0.
  */
 int a429_mode_step(a429_mode_state_t *st, const a429_mode_in_t *in, a429_pcmd_levels_t *levels);
 uint8_t a429_link_build_tx(a429_link_t *link, uint32_t *words, uint8_t max_n);
